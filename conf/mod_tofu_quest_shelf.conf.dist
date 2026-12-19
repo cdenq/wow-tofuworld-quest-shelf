@@ -1,0 +1,48 @@
+[worldserver]
+
+################################################################################
+# mod-tofu-quest-shelf (Tofu Worldview)
+#
+# A quest shelf beside the 25-slot quest log. Shelving a quest takes it out of the log and keeps its progress; taking it back restores that progress. A shelved quest gets no credit.
+# Shelving when the log is full needs core patch 0005 and Tofu.Quests.LogFullHook = 1 in worldserver.conf; without them a full log refuses new quests as stock, and everything else works.
+# Only real players have a shelf. Players use .shelf (list, add, take, swap, drop, auto, overflow) or the TofuQuestShelf addon.
+################################################################################
+
+#
+#    TofuQuestShelf.Enable
+#        Description: Turn the module on.
+#        Default:     0 - (Disabled)
+#                     1 - (Enabled)
+
+TofuQuestShelf.Enable = 0
+
+#
+#    TofuQuestShelf.MaxShelved
+#        Description: Most quests one character can have on the shelf. When it is full, a full quest log refuses new quests as stock.
+#        Default:     0 - (No limit)
+
+TofuQuestShelf.MaxShelved = 0
+
+#
+#    TofuQuestShelf.MirrorToBots
+#        Description: Shelving a quest fires the core's quest abandon hook, so mod-autonomous-altbots multibox drops it from the player's multibox alts (and its quest tally reports the abandon). Taking it back is a quest accept, so multibox gives it to them again (AutonomousAltBots.Multibox.AcceptFallback = 1).
+#        Default:     1 - (Enabled)
+#                     0 - (Disabled: alts keep shelved quests)
+
+TofuQuestShelf.MirrorToBots = 1
+
+#
+#    TofuQuestShelf.DefaultAutoUnshelve
+#        Description: For characters that never used ".shelf auto": after a quest is turned in, shelved quests come back into the free slots, longest shelved first.
+#        Default:     1 - (Enabled)
+#                     0 - (Disabled)
+
+TofuQuestShelf.DefaultAutoUnshelve = 1
+
+#
+#    TofuQuestShelf.DefaultAutoShelve
+#        Description: For characters that never used ".shelf overflow": accepting a quest with a full log shelves one quest first (completed quests first, then the one longest in the log). Needs Tofu.Quests.LogFullHook = 1.
+#        Default:     1 - (Enabled)
+#                     0 - (Disabled)
+
+TofuQuestShelf.DefaultAutoShelve = 1
