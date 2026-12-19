@@ -2,7 +2,7 @@
 ## Title: Tofu Quest Shelf
 ## Notes: The quest shelf of the Tofu Worldview server (mod-tofu-quest-shelf), docked to the quest log or Carbonite's quest window.
 ## Author: Tofu Worldview
-## Version: 1.0.0
+## Version: 1.0.1
 ## OptionalDeps: Carbonite
 ## SavedVariables: TofuQuestShelfDB
 

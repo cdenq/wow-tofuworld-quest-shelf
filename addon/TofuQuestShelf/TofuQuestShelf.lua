@@ -8,6 +8,9 @@
 --
 -- The panel docks to the right of the open quest log: Carbonite's quest window when Carbonite is loaded and its
 -- window is open, else the stock QuestLogFrame. With Carbonite, its quest list's right-click menu also gets "Shelve".
+-- A "Quest Shelf (n)" toggle button on the quest log's right edge shows or hides the panel. The panel opens by itself
+-- whenever the shelf gains a quest (the 26th accepted quest shelves one) and closes by itself when the shelf is empty.
+-- Nothing shows while the server module is off (the E line's last field is 0).
 
 local CMD_PREFIX = "AzerothCore"
 local SHELF_PREFIX = "TofuShelf"
@@ -19,6 +22,7 @@ local incoming = nil      -- the shelf being received (between B and E)
 local settings = { autoUnshelve = true, autoShelve = true, max = 0, on = true, known = false }
 local counter = 0
 local host = nil          -- the frame the panel is docked to
+local lastCount = nil     -- shelf size at the previous sync (nil before the first)
 
 local function say(msg)
   DEFAULT_CHAT_FRAME:AddMessage("|cff33ccffQuest Shelf:|r " .. msg)
@@ -183,15 +187,22 @@ for i = 1, ROWS do
   rows[i] = row
 end
 
--- The small "Shelf (n)" tab on the docked quest log.
+-- The "Quest Shelf (n)" toggle button on the docked quest log's right edge.
 local tab = CreateFrame("Button", "TofuQuestShelfTab", UIParent, "UIPanelButtonTemplate")
-tab:SetWidth(84)
+tab:SetWidth(120)
 tab:SetHeight(22)
 tab:SetFrameStrata("HIGH")
 tab:Hide()
+tab:SetScript("OnEnter", function(self)
+  GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+  GameTooltip:SetText("Quest Shelf", 1, 1, 1)
+  GameTooltip:AddLine("Show or hide your quest shelf. It opens by itself when a quest goes onto it.", nil, nil, nil, true)
+  GameTooltip:Show()
+end)
+tab:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
 local function tabText()
-  tab:SetText("Shelf (" .. #shelf .. ")")
+  tab:SetText((panel:IsShown() and "Hide" or "Show") .. " Shelf (" .. #shelf .. ")")
   title:SetText(settings.max > 0 and string.format("Quest Shelf (%d of %d)", #shelf, settings.max) or string.format("Quest Shelf (%d)", #shelf))
 end
 
@@ -244,17 +255,31 @@ end)
 
 -- Docking --------------------------------------------------------------------------------------------------------------
 
+local function setOpen(open)
+  TofuQuestShelfDB = TofuQuestShelfDB or {}
+  TofuQuestShelfDB.open = open and true or false
+  if open and host and settings.on then
+    panel:Show()
+  else
+    panel:Hide()
+  end
+  tabText()
+end
+
 local function dock(frame)
   if not frame then return end
   host = frame
+  if not settings.on then
+    tab:Hide()
+    panel:Hide()
+    return
+  end
   tab:ClearAllPoints()
-  tab:SetPoint("BOTTOMRIGHT", frame, "TOPRIGHT", 0, 0)
+  tab:SetPoint("TOPLEFT", frame, "TOPRIGHT", 0, -12)
   tab:Show()
   panel:ClearAllPoints()
-  panel:SetPoint("TOPLEFT", frame, "TOPRIGHT", 0, 0)
-  if TofuQuestShelfDB and TofuQuestShelfDB.open then
-    panel:Show()
-  end
+  panel:SetPoint("TOPLEFT", tab, "BOTTOMLEFT", 0, -2)
+  setOpen(TofuQuestShelfDB and TofuQuestShelfDB.open)
 end
 
 local function undock(frame)
@@ -265,20 +290,11 @@ local function undock(frame)
 end
 
 tab:SetScript("OnClick", function()
-  TofuQuestShelfDB = TofuQuestShelfDB or {}
-  if panel:IsShown() then
-    panel:Hide()
-    TofuQuestShelfDB.open = false
-  else
-    panel:Show()
-    TofuQuestShelfDB.open = true
-  end
+  setOpen(not panel:IsShown())
 end)
 
 close:SetScript("OnClick", function()
-  panel:Hide()
-  TofuQuestShelfDB = TofuQuestShelfDB or {}
-  TofuQuestShelfDB.open = false
+  setOpen(false)
 end)
 
 local function hookHost(frame)
@@ -345,18 +361,26 @@ events:SetScript("OnEvent", function(self, event, arg1, arg2, _, sender)
       settings.max = tonumber(f[5]) or 0
       settings.on = f[6] ~= "0"
       settings.known = true
-      if settings.on then
-        update()
-      else
+      local count = #shelf
+      if not settings.on then
         tab:Hide()
         panel:Hide()
+      else
+        if host then dock(host) end
+        if count == 0 then
+          setOpen(false)
+        elseif lastCount == nil or count > lastCount then
+          setOpen(true)
+        end
+        update()
       end
+      lastCount = count
     end
   elseif event == "ADDON_LOADED" then
     if arg1 == "Carbonite" then hookCarbonite() end
   elseif event == "PLAYER_ENTERING_WORLD" then
     self:UnregisterEvent("PLAYER_ENTERING_WORLD")
-    TofuQuestShelfDB = TofuQuestShelfDB or { open = true }
+    TofuQuestShelfDB = TofuQuestShelfDB or { open = false }
     hookHost(QuestLogFrame)
     hookCarbonite()
     send("shelf sync")
@@ -371,11 +395,13 @@ SlashCmdList["TOFUQUESTSHELF"] = function(msg)
     send("shelf sync")
     return
   end
+  if settings.known and not settings.on then
+    say("the quest shelf is off on this server.")
+    return
+  end
   if not host then
     ToggleFrame(QuestLogFrame)
   end
-  TofuQuestShelfDB = TofuQuestShelfDB or {}
-  TofuQuestShelfDB.open = true
-  if host then panel:Show() end
+  setOpen(true)
   update()
 end
