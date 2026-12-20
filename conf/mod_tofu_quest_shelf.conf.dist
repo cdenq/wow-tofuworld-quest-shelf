@@ -25,9 +25,9 @@ TofuQuestShelf.MaxShelved = 0
 
 #
 #    TofuQuestShelf.MirrorToBots
-#        Description: Shelving a quest fires the core's quest abandon hook, so mod-autonomous-altbots multibox drops it from the player's multibox alts (and its quest tally reports the abandon). Taking it back is a quest accept, so multibox gives it to them again (AutonomousAltBots.Multibox.AcceptFallback = 1).
+#        Description: The player's bots follow his shelf. With mod-tofubots-adjustments (QuestTally.Enable = 1) his multibox alts shelve, take back, and drop their copies when he does, progress kept on their hidden shelves. Without it, shelving fires the core's quest abandon hook, so mod-autonomous-altbots multibox drops the quest from his alts, and taking it back is a quest accept, so multibox gives it to them again (AutonomousAltBots.Multibox.AcceptFallback = 1).
 #        Default:     1 - (Enabled)
-#                     0 - (Disabled: alts keep shelved quests)
+#                     0 - (Disabled: alts keep the quests he shelves)
 
 TofuQuestShelf.MirrorToBots = 1
 

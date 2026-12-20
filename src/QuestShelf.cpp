@@ -11,9 +11,11 @@
  * - Auto unshelve: after a quest is turned in, shelved quests come back into the free slots, the longest shelved first
  *   (on the player's next update, so a chain's follow-up quest takes its slot first).
  * - Both are per character switches (.shelf auto, .shelf overflow), kept in tofu_quest_shelf_settings.
- * - Bots: only real players (a session with a socket) have a shelf. Shelving fires the core's quest abandon hook, so
- *   mod-autonomous-altbots multibox drops the quest from the player's multibox alts; taking it back is an accept, so
- *   multibox gives it to them again (Multibox.AcceptFallback). TofuQuestShelf.MirrorToBots = 0 turns the first off.
+ * - Bots: a bot's shelf is hidden (no addon, no commands) and changes only through TofuQuestShelf.h, which
+ *   mod-tofubots-adjustments uses to make its bots follow their master's shelf; an accept of a quest a bot holds on its
+ *   shelf brings back its progress, as for a player. A real player's shelve, take back, and drop go to the listener
+ *   (TofuQuestShelf::SetListener); with none, or when it declines, a shelve fires the core's quest abandon hook, so
+ *   mod-autonomous-altbots multibox drops the quest from the player's alts. TofuQuestShelf.MirrorToBots = 0 turns both off.
  * - Client: the TofuQuestShelf addon (addon/TofuQuestShelf) reads hidden addon whispers with the prefix TofuShelf and
  *   sends .shelf commands on the core's addon command channel.
  */
@@ -30,6 +32,7 @@
 #include "QuestDef.h"
 #include "ScriptMgr.h"
 #include "StringFormat.h"
+#include "TofuQuestShelf.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
 
@@ -38,6 +41,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace Acore::ChatCommands;
@@ -78,6 +82,10 @@ struct CharacterShelf
 // is held only while the map is read or changed, never across a core call that can call back into these hooks.
 std::recursive_mutex g_Mutex;
 std::unordered_map<ObjectGuid::LowType, CharacterShelf> g_Shelves;
+// Characters with shelf rows, read at startup and grown by every shelve: a bot's login loads its shelf only when listed,
+// so random bot logins cost no query.
+std::unordered_set<ObjectGuid::LowType> g_HasRows;
+TofuQuestShelf::Listener g_Listener = nullptr;
 
 char const* const ADDON_PREFIX = "TofuShelf";
 
@@ -89,6 +97,20 @@ bool IsRealPlayer(Player* player)
 bool Active(Player* player)
 {
     return g_Config.enable && IsRealPlayer(player);
+}
+
+// A real player's shelf changed: the listener (mod-tofubots-adjustments) copies it to his bots. False when there is none,
+// or it declines.
+bool Tell(Player* player, uint32 questId, TofuQuestShelf::Event event)
+{
+    if (!g_Config.mirrorToBots || !IsRealPlayer(player))
+        return false;
+    TofuQuestShelf::Listener listener;
+    {
+        std::lock_guard lock(g_Mutex);
+        listener = g_Listener;
+    }
+    return listener && listener(player, questId, event);
 }
 
 uint32 Now()
@@ -232,6 +254,10 @@ void DeleteEntered(ObjectGuid::LowType guid, uint32 questId)
 
 void SaveShelfEntry(ObjectGuid::LowType guid, ShelfEntry const& e)
 {
+    {
+        std::lock_guard lock(g_Mutex);
+        g_HasRows.insert(guid);
+    }
     CharacterDatabase.Execute(
         "REPLACE INTO `tofu_quest_shelf` (`guid`, `quest`, `status`, `explored`, `count1`, `count2`, `count3`, `count4`, "
         "`player_count`, `shelved_at`) VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
@@ -320,8 +346,10 @@ std::string Shelve(Player* player, uint32 questId)
     SaveShelfEntry(guid, entry);
     DeleteEntered(guid, questId);
 
-    if (g_Config.mirrorToBots)
-        sScriptMgr->OnPlayerQuestAbandon(player, questId);  // mod-autonomous-altbots multibox drops it from the alts
+    // The listener (mod-tofubots-adjustments) shelves the bots' copies; without it, mod-autonomous-altbots multibox drops
+    // the quest from the alts, as an abandon.
+    if (g_Config.mirrorToBots && IsRealPlayer(player) && !Tell(player, questId, TofuQuestShelf::Event::Shelved))
+        sScriptMgr->OnPlayerQuestAbandon(player, questId);
 
     LOG_INFO("module", "mod-tofu-quest-shelf: {} shelved quest {}", player->GetName(), questId);
     return "";
@@ -448,7 +476,8 @@ void AutoUnshelve(Player* player)
         SendSync(player);
 }
 
-void LoadCharacter(Player* player)
+// Real players: shelf, entered times, and switches. Bots (hidden shelf): the shelf only.
+void LoadCharacter(Player* player, bool real)
 {
     ObjectGuid::LowType const guid = player->GetGUID().GetCounter();
     CharacterShelf data;
@@ -481,6 +510,13 @@ void LoadCharacter(Player* player)
             }
             data.shelf.push_back(entry);
         } while (result->NextRow());
+    }
+
+    if (!real)
+    {
+        std::lock_guard lock(g_Mutex);
+        g_Shelves[guid] = std::move(data);
+        return;
     }
 
     if (QueryResult result = CharacterDatabase.Query(
@@ -530,6 +566,121 @@ std::string QuestName(uint32 questId, Player* player)
 }
 }  // namespace
 
+namespace TofuQuestShelf
+{
+void SetListener(Listener listener)
+{
+    std::lock_guard lock(g_Mutex);
+    g_Listener = listener;
+}
+
+bool Enabled()
+{
+    return g_Config.enable;
+}
+
+std::vector<Entry> Get(Player* player)
+{
+    std::vector<Entry> out;
+    if (!player)
+        return out;
+    std::lock_guard lock(g_Mutex);
+    if (CharacterShelf* data = Find(player->GetGUID().GetCounter()))
+        for (ShelfEntry const& e : data->shelf)
+        {
+            Entry entry;
+            entry.quest = e.quest;
+            entry.status = e.status;
+            entry.explored = e.explored;
+            for (uint8 i = 0; i < QUEST_OBJECTIVES_COUNT; ++i)
+                entry.counts[i] = e.counts[i];
+            entry.playerCount = e.playerCount;
+            out.push_back(entry);
+        }
+    return out;
+}
+
+std::string Shelve(Player* player, uint32 questId)
+{
+    if (!g_Config.enable)
+        return "the quest shelf is off";
+    std::string const why = ::Shelve(player, questId);
+    if (why.empty() && IsRealPlayer(player))
+        SendSync(player);
+    return why;
+}
+
+std::string TakeBack(Player* player, uint32 questId)
+{
+    if (!g_Config.enable)
+        return "the quest shelf is off";
+    return Unshelve(player, questId);
+}
+
+void Put(Player* player, Entry const& entry)
+{
+    if (!player || !entry.quest)
+        return;
+    ShelfEntry e;
+    e.quest = entry.quest;
+    e.status = entry.status;
+    e.explored = entry.explored;
+    for (uint8 i = 0; i < QUEST_OBJECTIVES_COUNT; ++i)
+        e.counts[i] = entry.counts[i];
+    e.playerCount = entry.playerCount;
+    e.shelvedAt = Now();
+    ObjectGuid::LowType const guid = player->GetGUID().GetCounter();
+    {
+        std::lock_guard lock(g_Mutex);
+        CharacterShelf& data = g_Shelves[guid];
+        std::erase_if(data.shelf, [&e](ShelfEntry const& old) { return old.quest == e.quest; });
+        data.shelf.push_back(e);
+    }
+    SaveShelfEntry(guid, e);
+    if (IsRealPlayer(player))
+        SendSync(player);
+}
+
+bool Drop(Player* player, uint32 questId)
+{
+    if (!player)
+        return false;
+    ObjectGuid::LowType const guid = player->GetGUID().GetCounter();
+    bool removed = false;
+    {
+        std::lock_guard lock(g_Mutex);
+        if (CharacterShelf* data = Find(guid))
+            removed = std::erase_if(data->shelf, [questId](ShelfEntry const& e) { return e.quest == questId; }) > 0;
+    }
+    if (!removed)
+        return false;
+    DeleteShelfEntry(guid, questId);
+    if (IsRealPlayer(player))
+        SendSync(player);
+    return true;
+}
+
+uint32 Clear(Player* player)
+{
+    if (!player)
+        return 0;
+    ObjectGuid::LowType const guid = player->GetGUID().GetCounter();
+    std::size_t removed = 0;
+    {
+        std::lock_guard lock(g_Mutex);
+        if (CharacterShelf* data = Find(guid))
+        {
+            removed = data->shelf.size();
+            data->shelf.clear();
+        }
+    }
+    CharacterDatabase.Execute("DELETE FROM `tofu_quest_shelf` WHERE `guid` = {}", guid);
+    if (IsRealPlayer(player))
+        SendSync(player);
+    return uint32(removed);
+}
+}  // namespace TofuQuestShelf
+
 class TofuQuestShelfWorldScript : public WorldScript
 {
 public:
@@ -550,6 +701,13 @@ public:
         for (char const* table : { "tofu_quest_shelf", "tofu_quest_shelf_entered", "tofu_quest_shelf_settings" })
             CharacterDatabase.DirectExecute(Acore::StringFormat(
                 "DELETE t FROM `{}` t LEFT JOIN `characters` c ON c.`guid` = t.`guid` WHERE c.`guid` IS NULL", table));
+        if (QueryResult result = CharacterDatabase.Query("SELECT DISTINCT `guid` FROM `tofu_quest_shelf`"))
+        {
+            std::lock_guard lock(g_Mutex);
+            do
+                g_HasRows.insert(result->Fetch()[0].Get<uint32>());
+            while (result->NextRow());
+        }
         if (g_Config.enable && !sConfigMgr->GetOption<bool>("Tofu.Quests.LogFullHook", false))
             LOG_WARN("module", "mod-tofu-quest-shelf: Tofu.Quests.LogFullHook is off in worldserver.conf (or core patch 0005 "
                                "is missing), so a full quest log refuses new quests instead of shelving one");
@@ -571,10 +729,21 @@ public:
 
     void OnPlayerLogin(Player* player) override
     {
-        if (!Active(player))
+        if (!g_Config.enable || !player)
             return;
-        LoadCharacter(player);
-        SendSync(player);
+        if (IsRealPlayer(player))
+        {
+            LoadCharacter(player, true);
+            SendSync(player);
+            return;
+        }
+        bool hasRows;
+        {
+            std::lock_guard lock(g_Mutex);
+            hasRows = g_HasRows.count(player->GetGUID().GetCounter()) > 0;
+        }
+        if (hasRows)
+            LoadCharacter(player, false);
     }
 
     void OnPlayerLogout(Player* player) override
@@ -603,11 +772,12 @@ public:
     }
 
     // Any accept, the shelf's own unshelve included (the core adds the quest before this hook). A shelved quest that is
-    // accepted again, from the shelf or from its giver, gets its saved progress back.
+    // accepted again, from the shelf or from its giver, gets its saved progress back; for bots too (their hidden shelf).
     void OnPlayerQuestAccept(Player* player, Quest const* quest) override
     {
-        if (!Active(player) || !quest)
+        if (!g_Config.enable || !player || !quest)
             return;
+        bool const real = IsRealPlayer(player);
         uint32 const questId = quest->GetQuestId();
         ObjectGuid::LowType const guid = player->GetGUID().GetCounter();
         uint32 const now = Now();
@@ -616,18 +786,22 @@ public:
         bool wasShelved = false;
         {
             std::lock_guard lock(g_Mutex);
-            CharacterShelf& data = g_Shelves[guid];
-            data.entered[questId] = now;
-            auto it = std::find_if(data.shelf.begin(), data.shelf.end(),
+            CharacterShelf* data = real ? &g_Shelves[guid] : Find(guid);
+            if (!data)
+                return;
+            if (real)
+                data->entered[questId] = now;
+            auto it = std::find_if(data->shelf.begin(), data->shelf.end(),
                                    [questId](ShelfEntry const& e) { return e.quest == questId; });
-            if (it != data.shelf.end())
+            if (it != data->shelf.end())
             {
                 entry = *it;
-                data.shelf.erase(it);
+                data->shelf.erase(it);
                 wasShelved = true;
             }
         }
-        SaveEntered(guid, questId, now);
+        if (real)
+            SaveEntered(guid, questId, now);
         if (!wasShelved)
             return;
         DeleteShelfEntry(guid, questId);
@@ -654,7 +828,10 @@ public:
         data.Explored = entry.explored ||
                         (entry.status == QUEST_STATUS_COMPLETE && quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT));
         player->GetQuestStatusSaveMap()[questId] = true;
+        if (!real)
+            return;
         SendSync(player);
+        Tell(player, questId, TofuQuestShelf::Event::TakenBack);
     }
 
     void OnPlayerCompleteQuest(Player* player, Quest const* quest) override
@@ -874,6 +1051,7 @@ public:
         if (!removed)
             return Fail(handler, player, QuestName(questId, player) + " is not on your quest shelf.");
         DeleteShelfEntry(guid, questId);
+        Tell(player, questId, TofuQuestShelf::Event::Dropped);
         Notify(player, QuestName(questId, player) + " was dropped from your quest shelf (abandoned).");
         LOG_INFO("module", "mod-tofu-quest-shelf: {} dropped quest {} from the shelf", player->GetName(), questId);
         SendSync(player);
