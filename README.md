@@ -7,7 +7,7 @@ The 3.3.5a quest log is 25 slots of player update fields that the client reads, 
 - **Shelve:** the quest leaves the log, and its progress (status, kill and object counts, explored flag, player kills) is saved in `acore_characters.tofu_quest_shelf`. The quest's own source item (the letter or package its giver handed over) is taken back and comes back with the quest; every item you collected for it stays in your bags.
 - **Take back:** the quest is added again and its saved progress restored; item objectives are counted from your bags, so a completed quest comes back completed as long as you still have the items.
 - **Paused:** a shelved quest gets no credit while it is on the shelf.
-- **Full log:** accepting a quest with a full log shelves one quest first: a completed quest before an incomplete one, then the one that has been in the log the longest. Needs core patch 0005 (`Tofu.Quests.LogFullHook = 1`, Tofu Worldview internal repo); without it a full log refuses new quests as stock.
+- **Full log:** accepting a quest with a full log shelves one quest first: a completed quest before an incomplete one, then the one that has been in the log the longest. The 3.3.5a client refuses an accept by itself while its log is full and never sends it, so the TofuQuestShelf addon holds the click, sends `.shelf room`, and accepts once the slot is free. Core patch 0005 (`Tofu.Quests.LogFullHook = 1`, Tofu Worldview internal repo) does the same on the server for accepts that do reach it.
 - **Turn-in:** after you turn in a quest, shelved quests come back into the free slots, longest shelved first.
 - **Accepting a shelved quest again** from its giver restores its saved progress too.
 - Never shelved: timed quests, quests whose giver put a spell on you for them, failed quests, and quests whose source item cannot be taken back (equipped).
@@ -23,6 +23,7 @@ The 3.3.5a quest log is 25 slots of player update fields that the client reads, 
 | `.shelf drop <quest link or id>` | Removes a quest from the shelf for good (abandoned) |
 | `.shelf auto on\|off` | Bring shelved quests back after a turn-in (per character) |
 | `.shelf overflow on\|off` | Shelve a quest when the log is full (per character) |
+| `.shelf room` | Shelve one quest by the full-log rule when the log is full (the addon sends it before an accept); answers the addon `R^1` or `R^0` |
 
 ## Client addon
 

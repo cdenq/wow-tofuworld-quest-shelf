@@ -393,6 +393,33 @@ std::vector<uint32> ShelveCandidates(Player* player)
     return out;
 }
 
+std::string QuestName(uint32 questId, Player* player);
+
+// Frees one quest log slot for an accept when the log is full and the character shelves on a full log: shelves the
+// first candidate (complete first, then longest in the log). True when a slot is free afterwards.
+bool MakeRoom(Player* player)
+{
+    if (player->FindQuestSlot(0) < MAX_QUEST_LOG_SIZE)
+        return true;
+    if (!Active(player))
+        return false;
+    {
+        std::lock_guard lock(g_Mutex);
+        CharacterShelf* data = Find(player->GetGUID().GetCounter());
+        if (!(data ? data->autoShelve : g_Config.defaultAutoShelve))
+            return false;
+    }
+    for (uint32 questId : ShelveCandidates(player))
+    {
+        if (!Shelve(player, questId).empty())
+            continue;
+        Notify(player, "Your quest log is full, so " + QuestName(questId, player) + " went to your quest shelf.");
+        SendSync(player);
+        return true;
+    }
+    return false;
+}
+
 // Fills the free slots from the shelf, longest shelved first; skips quests that cannot come back now.
 void AutoUnshelve(Player* player)
 {
@@ -667,24 +694,9 @@ public:
     // Core patch 0005: the log is full and the player accepts a quest he can take.
     bool OnPlayerQuestLogFull(Player* player, Quest const* quest) override
     {
-        if (!Active(player) || !quest)
+        if (!quest)
             return false;
-        {
-            std::lock_guard lock(g_Mutex);
-            CharacterShelf* data = Find(player->GetGUID().GetCounter());
-            bool const autoShelve = data ? data->autoShelve : g_Config.defaultAutoShelve;
-            if (!autoShelve)
-                return false;
-        }
-        for (uint32 questId : ShelveCandidates(player))
-        {
-            if (!Shelve(player, questId).empty())
-                continue;
-            Notify(player, "Your quest log is full, so " + QuestName(questId, player) + " went to your quest shelf.");
-            SendSync(player);
-            return true;
-        }
-        return false;
+        return MakeRoom(player);
     }
 };
 
@@ -706,6 +718,7 @@ public:
             { "auto", HandleAuto, SEC_PLAYER, Console::No },
             { "overflow", HandleOverflow, SEC_PLAYER, Console::No },
             { "sync", HandleSync, SEC_PLAYER, Console::No },
+            { "room", HandleRoom, SEC_PLAYER, Console::No },
         };
         static ChatCommandTable commandTable =
         {
@@ -864,6 +877,24 @@ public:
         Notify(player, QuestName(questId, player) + " was dropped from your quest shelf (abandoned).");
         LOG_INFO("module", "mod-tofu-quest-shelf: {} dropped quest {} from the shelf", player->GetName(), questId);
         SendSync(player);
+        return true;
+    }
+
+    // .shelf room: frees one log slot before an accept (the addon sends it, because the client refuses to send an
+    // accept while its log is full). Answers the addon with R^1 when a slot is free, R^0 when not.
+    static bool HandleRoom(ChatHandler* handler)
+    {
+        Player* player = Ready(handler);
+        if (!player)
+        {
+            if (handler->GetSession() && handler->GetSession()->GetPlayer())
+                SendAddon(handler->GetSession()->GetPlayer(), "R^0");
+            return true;
+        }
+        bool const room = MakeRoom(player);
+        SendAddon(player, room ? "R^1" : "R^0");
+        if (!room)
+            Notify(player, "Your quest log is full and no quest in it could go to your quest shelf.");
         return true;
     }
 

@@ -11,6 +11,8 @@
 -- A "Quest Shelf (n)" toggle button on the quest log's right edge shows or hides the panel. The panel opens by itself
 -- whenever the shelf gains a quest (the 26th accepted quest shelves one) and closes by itself when the shelf is empty.
 -- Nothing shows while the server module is off (the E line's last field is 0).
+-- Accepting a quest with a full log first sends ".shelf room"; the server shelves one quest and answers "R^1" (a slot
+-- is free) or "R^0" (none could go), and the accept follows once the client's log shows the free slot.
 
 local CMD_PREFIX = "AzerothCore"
 local SHELF_PREFIX = "TofuShelf"
@@ -336,6 +338,62 @@ local function hookCarbonite()
   return true
 end
 
+-- Accept with a full log ----------------------------------------------------------------------------------------------
+-- The client refuses an accept by itself while its log holds 25 quests and never sends it, so the server cannot shelve
+-- on its own. AcceptQuest (quest giver window) and ConfirmAcceptQuest (a quest a party member shared or started) are
+-- held: ".shelf room" asks the server to shelve one quest; on "R^1" the accept goes through as soon as the client's
+-- log shows the free slot (the slot change arrives with the next world update, after the addon whisper).
+
+local pending = nil       -- { fn = original accept, stage = "room"|"slot", left = seconds }
+local ROOM_TIMEOUT = 3
+local SLOT_TIMEOUT = 3
+
+local waiter = CreateFrame("Frame")
+waiter:Hide()
+waiter:SetScript("OnUpdate", function(self, elapsed)
+  if not pending then self:Hide() return end
+  pending.left = pending.left - elapsed
+  if pending.stage == "slot" and not logIsFull() then
+    local fn = pending.fn
+    pending = nil
+    self:Hide()
+    fn()
+  elseif pending.left <= 0 then
+    if pending.stage == "room" then
+      say("the server did not answer, so the quest was not accepted. Try again.")
+    else
+      say("the quest went to your shelf, but your log did not update in time. Click Accept again.")
+    end
+    pending = nil
+    self:Hide()
+  end
+end)
+
+local function holdAccept(original)
+  return function(...)
+    if pending or not (settings.known and settings.on and settings.autoShelve) or not logIsFull() then
+      return original(...)
+    end
+    pending = { fn = original, stage = "room", left = ROOM_TIMEOUT }
+    waiter:Show()
+    send("shelf room")
+  end
+end
+
+local function roomAnswer(ok)
+  if not pending or pending.stage ~= "room" then return end
+  if ok then
+    pending.stage = "slot"
+    pending.left = SLOT_TIMEOUT
+  else
+    pending = nil
+    waiter:Hide()
+  end
+end
+
+AcceptQuest = holdAccept(AcceptQuest)
+ConfirmAcceptQuest = holdAccept(ConfirmAcceptQuest)
+
 -- Messages -------------------------------------------------------------------------------------------------------------
 
 local events = CreateFrame("Frame")
@@ -346,7 +404,9 @@ events:SetScript("OnEvent", function(self, event, arg1, arg2, _, sender)
   if event == "CHAT_MSG_ADDON" then
     if arg1 ~= SHELF_PREFIX or sender ~= UnitName("player") then return end
     local f = split(arg2 or "")
-    if f[1] == "B" then
+    if f[1] == "R" then
+      roomAnswer(f[2] == "1")
+    elseif f[1] == "B" then
       incoming = {}
     elseif f[1] == "Q" and incoming then
       incoming[#incoming + 1] = {
