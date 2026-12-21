@@ -6,10 +6,12 @@
 -- ".shelf ..." commands on the core's addon command channel (prefix "AzerothCore", opcode "i", a 4-character counter,
 -- whispered to yourself), as TofuSetup's JambaGold.lua does. The server's chat lines say what happened.
 --
--- The panel docks to the right of the open quest log: Carbonite's quest window when Carbonite is loaded and its
--- window is open, else the stock QuestLogFrame. With Carbonite, its quest list's right-click menu also gets "Shelve".
--- A "Quest Shelf (n)" toggle button on the quest log's right edge shows or hides the panel. The panel opens by itself
--- whenever the shelf gains a quest (the 26th accepted quest shelves one) and closes by itself when the shelf is empty.
+-- The panel attaches to the open quest log, Carbonite's quest window when Carbonite is loaded and its window is open,
+-- else the stock QuestLogFrame: on its right side when the screen has room, else its left, else over its right edge,
+-- top edges level, so it moves with the window. With Carbonite, its quest list's right-click menu also gets "Shelve",
+-- and Shelve and Swap use the quest picked in its list. A "Shelf (n)" button in the quest log's title bar shows or
+-- collapses the panel. The panel opens by itself whenever the shelf gains a quest (the 26th accepted quest shelves one)
+-- and closes by itself when the shelf is empty.
 -- Nothing shows while the server module is off (the E line's last field is 0).
 -- Accepting a quest with a full log first sends ".shelf room"; the server shelves one quest and answers "R^1" (a slot
 -- is free) or "R^0" (none could go), and the accept follows once the client's log shows the free slot.
@@ -17,7 +19,7 @@
 local CMD_PREFIX = "AzerothCore"
 local SHELF_PREFIX = "TofuShelf"
 local ROWS = 9
-local ROW_HEIGHT = 38
+local ROW_HEIGHT = 40
 
 local shelf = {}          -- { id, level, complete, zone, title, progress }
 local incoming = nil      -- the shelf being received (between B and E)
@@ -52,8 +54,20 @@ local function logQuestId(index)
   return link and tonumber(string.match(link, "quest:(%d+)"))
 end
 
+-- The quest picked in Carbonite's quest list while its window is the docked host (its list's selected data holds the
+-- quest id in bits 16 and up, as its own right-click menu reads it), else nil.
+local function carboniteQuestId()
+  if not host or host == QuestLogFrame then return nil end
+  local Nx = _G.Nx
+  local list = type(Nx) == "table" and type(Nx.Que) == "table" and Nx.Que.Lis
+  if type(list) ~= "table" or type(list.Lis) ~= "table" or type(list.Lis.IGD) ~= "function" then return nil end
+  local ok, value = pcall(list.Lis.IGD, list.Lis)
+  local id = ok and type(value) == "number" and bit.rshift(value, 16) or nil
+  return id and id > 0 and id or nil
+end
+
 local function selectedQuestId()
-  return logQuestId(GetQuestLogSelection())
+  return carboniteQuestId() or logQuestId(GetQuestLogSelection())
 end
 
 local function logIsFull()
@@ -62,53 +76,72 @@ local function logIsFull()
 end
 
 -- Panel ----------------------------------------------------------------------------------------------------------------
+-- A framed window attached to the side of the open quest log (Carbonite's quest window or the stock QuestLogFrame) that
+-- has room, top edges level, so it moves with the quest log. It is never placed off screen.
+
+local PANEL_WIDTH = 380
+local GAP = 2
 
 local panel = CreateFrame("Frame", "TofuQuestShelfFrame", UIParent)
-panel:SetWidth(340)
-panel:SetHeight(110 + ROWS * ROW_HEIGHT)
+panel:SetWidth(PANEL_WIDTH)
+panel:SetHeight(122 + ROWS * ROW_HEIGHT)
 panel:SetFrameStrata("HIGH")
 panel:SetToplevel(true)
+panel:SetClampedToScreen(true)
 panel:EnableMouse(true)
 panel:SetBackdrop({
-  bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+  bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background-Dark",
   edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
   tile = true, tileSize = 32, edgeSize = 24,
   insets = { left = 6, right = 6, top = 6, bottom = 6 },
 })
 panel:Hide()
 
+local header = panel:CreateTexture(nil, "ARTWORK")
+header:SetTexture("Interface\\DialogFrame\\UI-DialogBox-Header")
+header:SetWidth(260)
+header:SetHeight(64)
+header:SetPoint("TOP", 0, 12)
+
 local title = panel:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-title:SetPoint("TOPLEFT", 14, -14)
+title:SetPoint("TOP", header, "TOP", 0, -14)
 title:SetText("Quest Shelf")
 
 local close = CreateFrame("Button", nil, panel, "UIPanelCloseButton")
-close:SetPoint("TOPRIGHT", -2, -2)
+close:SetPoint("TOPRIGHT", -3, -3)
 
 local shelveButton = CreateFrame("Button", "TofuQuestShelfShelveButton", panel, "UIPanelButtonTemplate")
-shelveButton:SetWidth(150)
+shelveButton:SetWidth(160)
 shelveButton:SetHeight(22)
-shelveButton:SetPoint("TOPLEFT", 12, -34)
+shelveButton:SetPoint("TOPLEFT", 16, -30)
 shelveButton:SetText("Shelve selected quest")
 
 local autoCheck = CreateFrame("CheckButton", "TofuQuestShelfAutoCheck", panel, "UICheckButtonTemplate")
 autoCheck:SetWidth(24)
 autoCheck:SetHeight(24)
-autoCheck:SetPoint("TOPLEFT", 12, -58)
-_G[autoCheck:GetName() .. "Text"]:SetText("Bring quests back when there is space")
+autoCheck:SetPoint("TOPLEFT", 14, -56)
+_G[autoCheck:GetName() .. "Text"]:SetText("Bring quests back when there's space")
 
 local overflowCheck = CreateFrame("CheckButton", "TofuQuestShelfOverflowCheck", panel, "UICheckButtonTemplate")
 overflowCheck:SetWidth(24)
 overflowCheck:SetHeight(24)
-overflowCheck:SetPoint("TOPLEFT", 12, -80)
+overflowCheck:SetPoint("TOPLEFT", 14, -78)
 _G[overflowCheck:GetName() .. "Text"]:SetText("Shelve a quest when the log is full")
 
+local divider = panel:CreateTexture(nil, "ARTWORK")
+divider:SetTexture(1, 0.82, 0, 0.35)
+divider:SetHeight(1)
+divider:SetPoint("TOPLEFT", 14, -108)
+divider:SetPoint("TOPRIGHT", -14, -108)
+
 local empty = panel:CreateFontString(nil, "OVERLAY", "GameFontDisable")
-empty:SetPoint("TOP", 0, -130)
+empty:SetPoint("TOP", 0, -140)
 empty:SetText("Your quest shelf is empty.")
 
+local LIST_TOP = -114
 local scroll = CreateFrame("ScrollFrame", "TofuQuestShelfScroll", panel, "FauxScrollFrameTemplate")
-scroll:SetPoint("TOPLEFT", 10, -106)
-scroll:SetPoint("BOTTOMRIGHT", -32, 12)
+scroll:SetPoint("TOPLEFT", 12, LIST_TOP)
+scroll:SetPoint("BOTTOMRIGHT", -34, 12)
 
 local rows = {}
 local update -- forward
@@ -127,24 +160,30 @@ end
 for i = 1, ROWS do
   local row = CreateFrame("Button", nil, panel)
   row:SetHeight(ROW_HEIGHT)
-  row:SetPoint("TOPLEFT", 12, -106 - (i - 1) * ROW_HEIGHT)
+  row:SetPoint("TOPLEFT", 12, LIST_TOP - (i - 1) * ROW_HEIGHT)
   row:SetPoint("RIGHT", scroll, "RIGHT", 0, 0)
   row:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
 
-  row.name = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-  row.name:SetPoint("TOPLEFT", 2, -4)
-  row.name:SetPoint("RIGHT", row, "RIGHT", -128, 0)
+  if i % 2 == 0 then
+    local stripe = row:CreateTexture(nil, "BACKGROUND")
+    stripe:SetAllPoints()
+    stripe:SetTexture(1, 1, 1, 0.04)
+  end
+
+  row.name = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+  row.name:SetPoint("TOPLEFT", 4, -5)
+  row.name:SetPoint("RIGHT", row, "RIGHT", -150, 0)
   row.name:SetJustifyH("LEFT")
 
   row.info = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   row.info:SetPoint("TOPLEFT", row.name, "BOTTOMLEFT", 0, -3)
-  row.info:SetPoint("RIGHT", row, "RIGHT", -128, 0)
+  row.info:SetPoint("RIGHT", row, "RIGHT", -150, 0)
   row.info:SetJustifyH("LEFT")
 
   local function button(label, x, tip, onClick)
     local b = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
-    b:SetWidth(42)
-    b:SetHeight(20)
+    b:SetWidth(48)
+    b:SetHeight(22)
     b:SetPoint("RIGHT", row, "RIGHT", x, 0)
     b:SetText(label)
     b:SetScript("OnEnter", function(self)
@@ -157,14 +196,14 @@ for i = 1, ROWS do
     return b
   end
 
-  row.take = button("Take", -86, "Put this quest back in your quest log, with its progress.", function(entry)
+  row.take = button("Take", -100, "Put this quest back in your quest log, with its progress.", function(entry)
     if logIsFull() then
       say("your quest log is full: select a quest in your log and press Swap.")
       return
     end
     send("shelf take " .. entry.id)
   end)
-  row.swap = button("Swap", -43, "Trade places with the quest selected in your quest log.", function(entry)
+  row.swap = button("Swap", -50, "Trade places with the quest selected in your quest log (or in Carbonite's quest list).", function(entry)
     local logId = selectedQuestId()
     if not logId then
       say("select a quest in your quest log first.")
@@ -189,22 +228,24 @@ for i = 1, ROWS do
   rows[i] = row
 end
 
--- The "Quest Shelf (n)" toggle button on the docked quest log's right edge.
+-- The "Shelf (n)" toggle button in the quest log's own title bar: shows or collapses the panel.
 local tab = CreateFrame("Button", "TofuQuestShelfTab", UIParent, "UIPanelButtonTemplate")
-tab:SetWidth(120)
-tab:SetHeight(22)
-tab:SetFrameStrata("HIGH")
+tab:SetWidth(84)
+tab:SetHeight(20)
+tab:SetFrameStrata("DIALOG")
+tab:SetClampedToScreen(true)
 tab:Hide()
 tab:SetScript("OnEnter", function(self)
-  GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+  GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
   GameTooltip:SetText("Quest Shelf", 1, 1, 1)
-  GameTooltip:AddLine("Show or hide your quest shelf. It opens by itself when a quest goes onto it.", nil, nil, nil, true)
+  GameTooltip:AddLine("Show or collapse your quest shelf. It opens by itself when a quest goes onto it.", nil, nil, nil, true)
   GameTooltip:Show()
 end)
 tab:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
 local function tabText()
-  tab:SetText((panel:IsShown() and "Hide" or "Show") .. " Shelf (" .. #shelf .. ")")
+  tab:SetText("Shelf (" .. #shelf .. ")")
+  if panel:IsShown() then tab:LockHighlight() else tab:UnlockHighlight() end
   title:SetText(settings.max > 0 and string.format("Quest Shelf (%d of %d)", #shelf, settings.max) or string.format("Quest Shelf (%d)", #shelf))
 end
 
@@ -216,7 +257,7 @@ update = function()
     row.entry = entry
     if entry then
       local color = entry.complete and "|cff40ff40" or "|cffffd200"
-      row.name:SetText(string.format("%s[%d] %s%s|r", color, entry.level, entry.title, entry.complete and " (complete)" or ""))
+      row.name:SetText(string.format("|cffa0a0a0[%d]|r %s%s%s|r", entry.level, color, entry.title, entry.complete and " (complete)" or ""))
       local info = entry.zone ~= "" and entry.zone or ""
       if entry.progress ~= "" then
         info = info ~= "" and (info .. "  -  " .. entry.progress) or entry.progress
@@ -257,10 +298,65 @@ end)
 
 -- Docking --------------------------------------------------------------------------------------------------------------
 
+local side = nil          -- "right" or "left" of the host, or "inside" when neither side has room
+
+-- Edges of a frame in UIParent units.
+local function edges(frame)
+  local left, right = frame:GetLeft(), frame:GetRight()
+  if not left or not right then return nil end
+  local k = frame:GetEffectiveScale() / UIParent:GetEffectiveScale()
+  return left * k, right * k
+end
+
+local function pickSide()
+  local left, right = edges(host)
+  if not left then return "right" end
+  local width = panel:GetWidth()
+  local screen = UIParent:GetRight() or 1024
+  if screen - right >= width + GAP then return "right" end
+  if left >= width + GAP then return "left" end
+  return "inside"
+end
+
+local function place(force)
+  if not host then return end
+  local want = pickSide()
+  if want == side and not force then return end
+  side = want
+  panel:ClearAllPoints()
+  if side == "right" then
+    panel:SetPoint("TOPLEFT", host, "TOPRIGHT", GAP, 0)
+  elseif side == "left" then
+    panel:SetPoint("TOPRIGHT", host, "TOPLEFT", -GAP, 0)
+  else
+    panel:SetPoint("TOPRIGHT", host, "TOPRIGHT", 0, 0)
+  end
+end
+
+-- The button sits in the host's title bar: left of Carbonite's own top-right buttons, or left of the stock close button.
+local function placeTab()
+  tab:ClearAllPoints()
+  if host == QuestLogFrame then
+    tab:SetPoint("TOPRIGHT", host, "TOPRIGHT", -44, -15)
+  else
+    tab:SetPoint("TOPRIGHT", host, "TOPRIGHT", -70, -1)
+  end
+end
+
+-- The host can be dragged (Carbonite) or resized; re-pick the side twice a second while the panel is open.
+local elapsedSincePlace = 0
+panel:SetScript("OnUpdate", function(self, elapsed)
+  elapsedSincePlace = elapsedSincePlace + elapsed
+  if elapsedSincePlace < 0.5 then return end
+  elapsedSincePlace = 0
+  place(false)
+end)
+
 local function setOpen(open)
   TofuQuestShelfDB = TofuQuestShelfDB or {}
   TofuQuestShelfDB.open = open and true or false
   if open and host and settings.on then
+    place(true)
     panel:Show()
   else
     panel:Hide()
@@ -276,11 +372,8 @@ local function dock(frame)
     panel:Hide()
     return
   end
-  tab:ClearAllPoints()
-  tab:SetPoint("TOPLEFT", frame, "TOPRIGHT", 0, -12)
+  placeTab()
   tab:Show()
-  panel:ClearAllPoints()
-  panel:SetPoint("TOPLEFT", tab, "BOTTOMLEFT", 0, -2)
   setOpen(TofuQuestShelfDB and TofuQuestShelfDB.open)
 end
 
