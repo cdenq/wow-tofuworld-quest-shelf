@@ -10,7 +10,7 @@ The 3.3.5a quest log is 25 slots of player update fields that the client reads, 
 - **Full log:** accepting a quest with a full log shelves one quest first: a completed quest before an incomplete one, then the one that has been in the log the longest. The 3.3.5a client refuses an accept by itself while its log is full and never sends it, so the TofuQuestShelf addon holds the click, sends `.shelf room`, and accepts once the slot is free. Core patch 0005 (`Tofu.Quests.LogFullHook = 1`, Tofu Worldview internal repo) does the same on the server for accepts that do reach it.
 - **Turn-in:** after you turn in a quest, shelved quests come back into the free slots, longest shelved first.
 - **Accepting a shelved quest again** from its giver restores its saved progress too.
-- Never shelved: timed quests, quests whose giver put a spell on you for them, failed quests, and quests whose source item cannot be taken back (equipped).
+- Never shelved: timed quests, quests whose giver put a spell on you for them, failed quests, escort and scripted-event quests (`SpecialFlags` bit 2 with no `areatrigger_involvedrelation` row), and quests whose source item cannot be taken back (equipped).
 
 ## Commands (players)
 

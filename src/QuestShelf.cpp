@@ -86,6 +86,10 @@ std::unordered_map<ObjectGuid::LowType, CharacterShelf> g_Shelves;
 // so random bot logins cost no query.
 std::unordered_set<ObjectGuid::LowType> g_HasRows;
 TofuQuestShelf::Listener g_Listener = nullptr;
+// Quests completed by reaching a spot (`areatrigger_involvedrelation`), read once at startup: a quest with
+// QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT that is not listed is completed by a script event (escorts, scripted events)
+// and is never shelved.
+std::unordered_set<uint32> g_ExplorationQuests;
 
 char const* const ADDON_PREFIX = "TofuShelf";
 
@@ -286,6 +290,8 @@ std::string CannotShelve(Player* player, Quest const* quest)
         return "its quest giver put a spell on you for it";
     if (player->GetQuestStatus(quest->GetQuestId()) == QUEST_STATUS_FAILED)
         return "it has failed";
+    if (quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT) && !g_ExplorationQuests.count(quest->GetQuestId()))
+        return "it is an escort or scripted event quest";
     return "";
 }
 
@@ -706,6 +712,13 @@ public:
             std::lock_guard lock(g_Mutex);
             do
                 g_HasRows.insert(result->Fetch()[0].Get<uint32>());
+            while (result->NextRow());
+        }
+        g_ExplorationQuests.clear();
+        if (QueryResult result = WorldDatabase.Query("SELECT DISTINCT `quest` FROM `areatrigger_involvedrelation`"))
+        {
+            do
+                g_ExplorationQuests.insert(result->Fetch()[0].Get<uint32>());
             while (result->NextRow());
         }
         if (g_Config.enable && !sConfigMgr->GetOption<bool>("Tofu.Quests.LogFullHook", false))
