@@ -5,7 +5,7 @@
 #
 # A quest shelf beside the 25-slot quest log. Shelving a quest takes it out of the log and keeps its progress; taking it back restores that progress. A shelved quest gets no credit.
 # Shelving when the log is full needs core patch 0005 and Tofu.Quests.LogFullHook = 1 in worldserver.conf; without them a full log refuses new quests as stock, and everything else works.
-# Only real players have a shelf. Players use .shelf (list, add, take, swap, drop, auto, overflow) or the TofuQuestShelf addon.
+# Every character has a shelf; players use .shelf (list, add, take, swap, drop, auto, overflow) or the TofuQuestShelf addon. A character that runs as a bot has the same shelf, changed only by mod-tofubots-adjustments.
 ################################################################################
 
 #

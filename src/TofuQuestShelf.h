@@ -1,8 +1,8 @@
 /*
  * mod-tofu-quest-shelf (Tofu Worldview): the shelf's interface for other modules (mod-tofubots-adjustments).
  *
- * Every character can hold a shelf. Real players see theirs through the TofuQuestShelf addon and the .shelf commands; a
- * bot's shelf is hidden and is changed only through these calls (and a turn-in of a quest on it). A shelved quest keeps
+ * Every character can hold a shelf. Real players see theirs through the TofuQuestShelf addon and the .shelf commands; while
+ * a character runs as a bot its shelf is changed only through these calls (and a turn-in of a quest on it). A shelved quest keeps
  * its status (Player::GetQuestStatus) and its items and has no log slot (Player::FindQuestSlot). Call these on the world thread, or on the character's
  * own map thread.
  */
@@ -53,6 +53,10 @@ namespace TofuQuestShelf
     // not. Bots too.
     std::string Shelve(Player* player, uint32 questId);
     std::string TakeBack(Player* player, uint32 questId);
+
+    // Frees a slot in a full quest log by shelving one quest (complete first, then the longest in the log). True when a slot
+    // is free afterwards. Bots too.
+    bool MakeRoom(Player* player);
 
     // Puts a quest on the shelf with the given progress, without it being in the log (replaces a shelved copy).
     void Put(Player* player, Entry const& entry);

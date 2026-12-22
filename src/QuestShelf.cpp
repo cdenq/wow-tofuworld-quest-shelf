@@ -14,8 +14,9 @@
  * - Auto unshelve: after a quest is turned in, shelved quests come back into the free slots, the longest shelved first
  *   (on the player's next update, so a chain's follow-up quest takes its slot first).
  * - Both are per character switches (.shelf auto, .shelf overflow), kept in tofu_quest_shelf_settings.
- * - Bots: a bot's shelf is hidden (no addon, no commands) and changes only through TofuQuestShelf.h, which
- *   mod-tofubots-adjustments uses to make its bots follow their master's shelf. A real player's shelve, take back, and drop go to the listener
+ * - Bots: a bot's shelf is the character's own shelf, the one a player sees when he logs in on it. While it runs as a bot
+ *   it has no addon and no commands and changes only through TofuQuestShelf.h, which mod-tofubots-adjustments uses to
+ *   make its bots follow their master's shelf and shelve a quest when their log is full. A real player's shelve, take back, and drop go to the listener
  *   (TofuQuestShelf::SetListener); with none, or when it declines, a shelve fires the core's quest abandon hook, so
  *   mod-autonomous-altbots multibox drops the quest from the player's alts. TofuQuestShelf.MirrorToBots = 0 turns both off.
  * - Client: the TofuQuestShelf addon (addon/TofuQuestShelf) reads hidden addon whispers with the prefix TofuShelf and
@@ -617,12 +618,13 @@ std::vector<uint32> ShelveCandidates(Player* player)
 std::string QuestName(uint32 questId, Player* player);
 
 // Frees one quest log slot for an accept when the log is full and the character shelves on a full log: shelves the
-// first candidate (complete first, then longest in the log). True when a slot is free afterwards.
+// first candidate (complete first, then longest in the log). True when a slot is free afterwards. Bots too (their own
+// log-full accepts never get here: see OnPlayerQuestLogFull).
 bool MakeRoom(Player* player)
 {
     if (player->FindQuestSlot(0) < MAX_QUEST_LOG_SIZE)
         return true;
-    if (!Active(player))
+    if (!g_Config.enable)
         return false;
     {
         std::lock_guard lock(g_Mutex);
@@ -634,8 +636,11 @@ bool MakeRoom(Player* player)
     {
         if (!Shelve(player, questId).empty())
             continue;
-        Notify(player, "Your quest log is full, so " + QuestName(questId, player) + " went to your quest shelf.");
-        SendSync(player);
+        if (IsRealPlayer(player))
+        {
+            Notify(player, "Your quest log is full, so " + QuestName(questId, player) + " went to your quest shelf.");
+            SendSync(player);
+        }
         return true;
     }
     return false;
@@ -810,6 +815,11 @@ std::string TakeBack(Player* player, uint32 questId)
     if (!g_Config.enable)
         return "the quest shelf is off";
     return Unshelve(player, questId);
+}
+
+bool MakeRoom(Player* player)
+{
+    return player && ::MakeRoom(player);
 }
 
 void Put(Player* player, Entry const& entry)
@@ -1092,10 +1102,11 @@ public:
         trans->Append("DELETE FROM `tofu_quest_shelf_settings` WHERE `guid` = {}", guid);
     }
 
-    // Core patch 0005: the log is full and the player accepts a quest he can take.
+    // Core patch 0005: the log is full and the player accepts a quest he can take. Real players only: whoever runs a bot
+    // decides whether it shelves (TofuQuestShelf::MakeRoom), so random bots do not fill the table.
     bool OnPlayerQuestLogFull(Player* player, Quest const* quest) override
     {
-        if (!quest)
+        if (!quest || !Active(player))
             return false;
         return MakeRoom(player);
     }

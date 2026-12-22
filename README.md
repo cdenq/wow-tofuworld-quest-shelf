@@ -33,7 +33,7 @@ The 3.3.5a quest log is 25 slots of player update fields that the client reads, 
 
 ## Bots
 
-Bots have a hidden shelf: no addon and no `.shelf` commands, changed only through `src/TofuQuestShelf.h` (other modules) and by turning in a quest on it. mod-tofubots-adjustments registers a listener (`TofuQuestShelf::SetListener`) and makes your multibox alts shelve, take back, and drop their copies when you do, and its `qhard` copies your shelf onto your bots. Without that listener (or while it declines), shelving fires the core's quest abandon hook, so mod-autonomous-altbots multibox drops the quest from your alts, and taking it back is a quest accept, so multibox gives it to them again (`AutonomousAltBots.Multibox.AcceptFallback = 1`). `TofuQuestShelf.MirrorToBots = 0` turns both off.
+A character that runs as a bot has its own shelf, the one you see when you log in on it: while it is a bot there is no addon and no `.shelf` commands, and it changes only through `src/TofuQuestShelf.h` (other modules) and by turning in a quest on it. mod-tofubots-adjustments registers a listener (`TofuQuestShelf::SetListener`) and makes your multibox alts shelve, take back, and drop their copies when you do, its `qsync` shelves a bot's quest when the log is full, and its `qhard` empties a bot's log and shelf. Without that listener (or while it declines), shelving fires the core's quest abandon hook, so mod-autonomous-altbots multibox drops the quest from your alts, and taking it back is a quest accept, so multibox gives it to them again (`AutonomousAltBots.Multibox.AcceptFallback = 1`). `TofuQuestShelf.MirrorToBots = 0` turns both off.
 
 ## Install
 
