@@ -1,10 +1,13 @@
 /*
  * mod-tofu-quest-shelf (Tofu Worldview): a quest shelf beside the 25-slot quest log.
  *
- * Shelving a quest takes it out of the log (its slot and its status) and keeps its saved progress in
- * acore_characters.tofu_quest_shelf. Taking it back adds it again and restores that progress. A shelved quest gets no
- * credit while it is shelved. The quest's own source item (the letter or package its giver hands over) goes back to the
- * giver's side while it is shelved and comes back with it; every other item the player collected stays in the bags.
+ * Shelving a quest clears its log slot and keeps its status (Player::getQuestStatusMap) and its items. The core gives
+ * credit only to quests in a slot, so a shelved quest is paused; everything that reads the status still sees it as held:
+ * its giver does not offer it again, and a completed one is turned in at its ender straight from the shelf. Taking it
+ * back writes it into a free slot. acore_characters.tofu_quest_shelf says which quests are shelved, with the progress
+ * they had when they were shelved. The core fills the 25 slots in row order at login, so RebuildLog sorts them out then.
+ * A row whose quest has no status (shelved before the status was kept, with no bag room for its source item since) is
+ * taken back by accepting the quest again; the accept hook restores its progress.
  *
  * - Auto shelve: with core patch 0005 (Tofu.Quests.LogFullHook = 1), accepting a quest with a full log shelves one quest
  *   first: a completed one before an incomplete one, the one that has been in the log the longest first.
@@ -12,8 +15,7 @@
  *   (on the player's next update, so a chain's follow-up quest takes its slot first).
  * - Both are per character switches (.shelf auto, .shelf overflow), kept in tofu_quest_shelf_settings.
  * - Bots: a bot's shelf is hidden (no addon, no commands) and changes only through TofuQuestShelf.h, which
- *   mod-tofubots-adjustments uses to make its bots follow their master's shelf; an accept of a quest a bot holds on its
- *   shelf brings back its progress, as for a player. A real player's shelve, take back, and drop go to the listener
+ *   mod-tofubots-adjustments uses to make its bots follow their master's shelf. A real player's shelve, take back, and drop go to the listener
  *   (TofuQuestShelf::SetListener); with none, or when it declines, a shelve fires the core's quest abandon hook, so
  *   mod-autonomous-altbots multibox drops the quest from the player's alts. TofuQuestShelf.MirrorToBots = 0 turns both off.
  * - Client: the TofuQuestShelf addon (addon/TofuQuestShelf) reads hidden addon whispers with the prefix TofuShelf and
@@ -173,6 +175,35 @@ std::string ZoneName(Quest const* quest, Player* player)
     return name ? name : "";
 }
 
+// The quest's status data when the character holds the quest (in the log or on the shelf), else nullptr.
+QuestStatusData* HeldStatus(Player* player, uint32 questId)
+{
+    QuestStatusMap& statusMap = player->getQuestStatusMap();
+    auto it = statusMap.find(questId);
+    if (it == statusMap.end())
+        return nullptr;
+    QuestStatus const status = it->second.Status;
+    return status == QUEST_STATUS_COMPLETE || status == QUEST_STATUS_INCOMPLETE || status == QUEST_STATUS_FAILED ? &it->second
+                                                                                                                  : nullptr;
+}
+
+void CopyStatus(ShelfEntry& entry, QuestStatusData const& data)
+{
+    entry.status = uint8(data.Status);
+    entry.explored = data.Explored;
+    for (uint8 i = 0; i < QUEST_OBJECTIVES_COUNT; ++i)
+        entry.counts[i] = data.CreatureOrGOCount[i];
+    entry.playerCount = data.PlayerCount;
+}
+
+// The entry with the quest's progress as it is now.
+ShelfEntry Live(Player* player, ShelfEntry entry)
+{
+    if (QuestStatusData const* data = HeldStatus(player, entry.quest))
+        CopyStatus(entry, *data);
+    return entry;
+}
+
 // "3/8, 1/1": the saved kill and object counts, the items now in the bags and bank, and the player kills.
 std::string Progress(ShelfEntry const& entry, Quest const* quest, Player* player)
 {
@@ -212,8 +243,9 @@ void SendSync(Player* player)
     }
 
     SendAddon(player, "B");
-    for (ShelfEntry const& entry : shelf)
+    for (ShelfEntry const& saved : shelf)
     {
+        ShelfEntry const entry = Live(player, saved);
         Quest const* quest = sObjectMgr->GetQuestTemplate(entry.quest);
         if (!quest)
             continue;
@@ -281,11 +313,13 @@ void SaveSettings(ObjectGuid::LowType guid, CharacterShelf const& data)
         data.autoUnshelve ? 1 : 0, data.autoShelve ? 1 : 0);
 }
 
-// Why a quest in the log cannot be shelved, or empty when it can (the source item check comes at the shelve itself).
+// Why a quest in the log cannot be shelved, or empty when it can.
 std::string CannotShelve(Player* player, Quest const* quest)
 {
     if (quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_TIMED))
         return "it is timed";
+    if (quest->HasFlag(QUEST_FLAGS_STAY_ALIVE))
+        return "it fails when you die";
     if (quest->GetSrcSpell() > 0)
         return "its quest giver put a spell on you for it";
     if (player->GetQuestStatus(quest->GetQuestId()) == QUEST_STATUS_FAILED)
@@ -293,6 +327,96 @@ std::string CannotShelve(Player* player, Quest const* quest)
     if (quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT) && !g_ExplorationQuests.count(quest->GetQuestId()))
         return "it is an escort or scripted event quest";
     return "";
+}
+
+void UpdatePvPFlag(Player* player, Quest const* quest)
+{
+    if (!quest->HasFlag(QUEST_FLAGS_FLAGS_PVP))
+        return;
+    player->pvpInfo.IsHostile = player->pvpInfo.IsInHostileArea || player->HasPvPForcingQuest();
+    player->UpdatePvPState();
+}
+
+// Item objectives are counted only while a quest is in a slot: counts them again from the bags and bank (as
+// Player::AdjustQuestReqItemCount) and sets the quest complete or incomplete to match.
+void Recount(Player* player, Quest const* quest)
+{
+    uint32 const questId = quest->GetQuestId();
+    QuestStatusData* data = HeldStatus(player, questId);
+    if (!data || data->Status == QUEST_STATUS_FAILED)
+        return;
+    bool missing = false;
+    if (quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_DELIVER))
+        for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
+            if (uint32 const need = quest->RequiredItemCount[i])
+            {
+                data->ItemCount[i] = uint16(std::min(player->GetItemCount(quest->RequiredItemId[i], true), need));
+                missing = missing || data->ItemCount[i] < need;
+            }
+    player->GetQuestStatusSaveMap()[questId] = true;
+    if (data->Status == QUEST_STATUS_COMPLETE && missing)
+        player->IncompleteQuest(questId);
+    else if (data->Status == QUEST_STATUS_INCOMPLETE && player->CanCompleteQuest(questId))
+        player->CompleteQuest(questId);
+}
+
+// Shows a held quest in a log slot, as Player::_LoadQuestStatus does.
+void FillSlot(Player* player, uint16 slot, Quest const* quest, QuestStatusData const& data)
+{
+    uint32 timer = 0;
+    if (quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_TIMED))
+        timer = Now() + data.Timer / IN_MILLISECONDS;
+    player->SetQuestSlot(slot, quest->GetQuestId(), timer);
+    if (data.Status == QUEST_STATUS_COMPLETE)
+        player->SetQuestSlotState(slot, QUEST_STATE_COMPLETE);
+    else if (data.Status == QUEST_STATUS_FAILED)
+        player->SetQuestSlotState(slot, QUEST_STATE_FAIL);
+    for (uint8 i = 0; i < QUEST_OBJECTIVES_COUNT; ++i)
+        if (data.CreatureOrGOCount[i])
+            player->SetQuestSlotCounter(slot, i, data.CreatureOrGOCount[i]);
+    if (data.PlayerCount)
+        player->SetQuestSlotCounter(slot, QUEST_PVP_KILL_SLOT, data.PlayerCount);
+}
+
+// Gives the character a shelved quest's status from its saved progress, with its source item, when it has none: a quest
+// shelved before the status was kept, or one copied onto a bot's shelf. False when its source item does not fit or
+// another quest of its exclusive group was taken since; it then stays a saved row.
+bool Hold(Player* player, ShelfEntry const& entry)
+{
+    if (HeldStatus(player, entry.quest))
+        return true;
+    Quest const* quest = sObjectMgr->GetQuestTemplate(entry.quest);
+    if (!quest || !player->SatisfyQuestExclusiveGroup(quest, false))
+        return false;
+    if (uint32 const itemId = quest->GetSrcItemId())
+        if (player->GetItemCount(itemId, true) < std::max<uint32>(quest->GetSrcItemCount(), 1) && !player->GiveQuestSourceItem(quest))
+            return false;
+
+    QuestStatusData& data = player->getQuestStatusMap()[entry.quest];
+    data.Status = entry.status == QUEST_STATUS_FAILED ? QUEST_STATUS_FAILED : QUEST_STATUS_INCOMPLETE;
+    // A quest a script completed by event (no explored flag set) was complete when it was shelved.
+    data.Explored = entry.explored ||
+                    (entry.status == QUEST_STATUS_COMPLETE && quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT));
+    data.Timer = 0;
+    for (uint8 i = 0; i < QUEST_OBJECTIVES_COUNT; ++i)
+        data.CreatureOrGOCount[i] = entry.counts[i];
+    data.PlayerCount = entry.playerCount;
+    player->GetQuestStatusSaveMap()[entry.quest] = true;
+    Recount(player, quest);
+    return true;
+}
+
+// Takes a shelved quest's status and quest items away, as an abandon does (WorldSession::HandleQuestLogRemoveQuest),
+// without the abandon achievement count. False when its source item cannot be taken (equipped, for example) and force is
+// not set.
+bool Abandon(Player* player, uint32 questId, bool force)
+{
+    if (HeldStatus(player, questId) && !player->TakeQuestSourceItem(questId, !force) && !force)
+        return false;
+    player->AbandonQuest(questId);
+    if (HeldStatus(player, questId))
+        player->RemoveActiveQuest(questId);
+    return true;
 }
 
 // Takes a quest out of the log and puts it on the shelf. Empty on success, else why not.
@@ -314,32 +438,20 @@ std::string Shelve(Player* player, uint32 questId)
         if (data && data->shelf.size() >= g_Config.maxShelved)
             return Acore::StringFormat("your shelf is full ({} quests)", g_Config.maxShelved);
     }
-
-    QuestStatusMap& statusMap = player->getQuestStatusMap();
-    auto status = statusMap.find(questId);
-    if (status == statusMap.end())
+    QuestStatusData const* status = HeldStatus(player, questId);
+    if (!status)
         return "it is not in your quest log";
 
     ShelfEntry entry;
     entry.quest = questId;
-    entry.status = uint8(status->second.Status);
-    entry.explored = status->second.Explored;
-    for (uint8 i = 0; i < QUEST_OBJECTIVES_COUNT; ++i)
-        entry.counts[i] = status->second.CreatureOrGOCount[i];
-    entry.playerCount = status->second.PlayerCount;
     entry.shelvedAt = Now();
+    CopyStatus(entry, *status);
 
-    // As WorldSession::HandleQuestLogRemoveQuest abandons it, without AbandonQuest (which destroys the items the
-    // player collected for it) and without the achievement abandon count.
-    if (!player->TakeQuestSourceItem(questId, true))
-        return "its quest item cannot be taken back right now";
-    player->RemoveActiveQuest(questId);
+    // Only the slot goes: the status and the quest's items stay (see the top of this file).
     player->SetQuestSlot(slot, 0);
-    if (quest->HasFlag(QUEST_FLAGS_FLAGS_PVP))
-    {
-        player->pvpInfo.IsHostile = player->pvpInfo.IsInHostileArea || player->HasPvPForcingQuest();
-        player->UpdatePvPState();
-    }
+    player->GetQuestStatusSaveMap()[questId] = true;
+    UpdatePvPFlag(player, quest);
+    player->SendQuestUpdate(questId);
 
     ObjectGuid::LowType const guid = player->GetGUID().GetCounter();
     {
@@ -361,7 +473,17 @@ std::string Shelve(Player* player, uint32 questId)
     return "";
 }
 
-// Puts a shelved quest back in the log; the accept hook restores its progress. Empty on success, else why not.
+// Why a shelved quest cannot be taken back, a full log aside; empty when it can.
+std::string CannotTake(Player* player, Quest const* quest)
+{
+    if (HeldStatus(player, quest->GetQuestId()))
+        return "";
+    if (!player->CanTakeQuest(quest, false))
+        return "you cannot take it right now";
+    return "";
+}
+
+// Puts a shelved quest back in the log with its progress. Empty on success, else why not.
 std::string Unshelve(Player* player, uint32 questId)
 {
     if (!IsShelved(player, questId))
@@ -371,18 +493,83 @@ std::string Unshelve(Player* player, uint32 questId)
         return "that quest no longer exists";
     if (player->FindQuestSlot(questId) < MAX_QUEST_LOG_SIZE)
         return "it is already in your quest log";
-    if (player->FindQuestSlot(0) >= MAX_QUEST_LOG_SIZE)
+    uint16 const slot = player->FindQuestSlot(0);
+    if (slot >= MAX_QUEST_LOG_SIZE)
         return "your quest log is full";
-    if (!player->CanTakeQuest(quest, false))
-        return "you cannot take it right now";
-    if (!player->CanAddQuest(quest, false))
-        return "your bags have no room for its quest item";
+    std::string const why = CannotTake(player, quest);
+    if (!why.empty())
+        return why;
 
-    player->AddQuestAndCheckCompletion(quest, nullptr);
-    if (player->FindQuestSlot(questId) >= MAX_QUEST_LOG_SIZE)
-        return "the server did not add it";
+    if (!HeldStatus(player, questId))
+    {
+        // A saved row with no status: accepted again, and the accept hook restores its progress.
+        if (!player->CanAddQuest(quest, false))
+            return "your bags have no room for its quest item";
+        player->AddQuestAndCheckCompletion(quest, nullptr);
+        if (player->FindQuestSlot(questId) >= MAX_QUEST_LOG_SIZE)
+            return "the server did not add it";
+    }
+    else
+    {
+        FillSlot(player, slot, quest, *HeldStatus(player, questId));
+        Recount(player, quest);
+        UpdatePvPFlag(player, quest);
+        player->SendQuestUpdate(questId);
+        ObjectGuid::LowType const guid = player->GetGUID().GetCounter();
+        {
+            std::lock_guard lock(g_Mutex);
+            if (CharacterShelf* data = Find(guid))
+                std::erase_if(data->shelf, [questId](ShelfEntry const& e) { return e.quest == questId; });
+        }
+        DeleteShelfEntry(guid, questId);
+        // Other modules see a take back as an accept (mod-autonomous-altbots multibox gives the quest to alts that lack
+        // it, the bot quest tally counts it); this module's own accept hook notes when it entered the log.
+        sScriptMgr->OnPlayerQuestAccept(player, quest);
+        Tell(player, questId, TofuQuestShelf::Event::TakenBack);
+    }
     LOG_INFO("module", "mod-tofu-quest-shelf: {} took quest {} back from the shelf", player->GetName(), questId);
     return "";
+}
+
+// At login the core gives the first 25 held quests a slot in row order, shelved or not, and leaves the rest without one.
+// Shelved quests give up their slot and get a status when they have none; quests that belong in the log get the free
+// slots. One that finds no slot (accepted while the module was off) goes to the shelf.
+void RebuildLog(Player* player, std::vector<ShelfEntry>& shelf)
+{
+    std::unordered_set<uint32> shelved;
+    for (ShelfEntry const& entry : shelf)
+    {
+        shelved.insert(entry.quest);
+        if (uint16 const slot = player->FindQuestSlot(entry.quest); slot < MAX_QUEST_LOG_SIZE)
+            player->SetQuestSlot(slot, 0);
+        if (!Hold(player, entry))
+            LOG_INFO("module", "mod-tofu-quest-shelf: {} keeps quest {} as a saved row (no bag room for its item, or another quest of its group was taken)",
+                     player->GetName(), entry.quest);
+    }
+
+    std::vector<uint32> unplaced;
+    for (auto const& [questId, data] : player->getQuestStatusMap())
+        if (!shelved.count(questId) && HeldStatus(player, questId) && player->FindQuestSlot(questId) >= MAX_QUEST_LOG_SIZE)
+            unplaced.push_back(questId);
+    std::sort(unplaced.begin(), unplaced.end());
+    for (uint32 questId : unplaced)
+    {
+        Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+        if (!quest)
+            continue;
+        if (uint16 const slot = player->FindQuestSlot(0); slot < MAX_QUEST_LOG_SIZE)
+        {
+            FillSlot(player, slot, quest, *HeldStatus(player, questId));
+            Recount(player, quest);
+            continue;
+        }
+        ShelfEntry entry;
+        entry.quest = questId;
+        entry.shelvedAt = Now();
+        CopyStatus(entry, *HeldStatus(player, questId));
+        shelf.push_back(entry);
+        SaveShelfEntry(player->GetGUID().GetCounter(), entry);
+    }
 }
 
 // The quest the log gives up when it is full: completed before incomplete, then the one longest in the log (quests
@@ -506,10 +693,9 @@ void LoadCharacter(Player* player, bool real)
             entry.playerCount = fields[7].Get<uint16>();
             entry.shelvedAt = fields[8].Get<uint32>();
 
-            // Gone from the game, or back in the log another way (a GM, an older build): no longer shelved.
+            // Gone from the game, or turned in: no longer shelved.
             Quest const* quest = sObjectMgr->GetQuestTemplate(entry.quest);
-            if (!quest || player->FindQuestSlot(entry.quest) < MAX_QUEST_LOG_SIZE ||
-                (!quest->IsRepeatable() && player->GetQuestRewardStatus(entry.quest)))
+            if (!quest || (!quest->IsRepeatable() && player->GetQuestRewardStatus(entry.quest)))
             {
                 DeleteShelfEntry(guid, entry.quest);
                 continue;
@@ -517,6 +703,8 @@ void LoadCharacter(Player* player, bool real)
             data.shelf.push_back(entry);
         } while (result->NextRow());
     }
+
+    RebuildLog(player, data.shelf);
 
     if (!real)
     {
@@ -592,8 +780,9 @@ std::vector<Entry> Get(Player* player)
         return out;
     std::lock_guard lock(g_Mutex);
     if (CharacterShelf* data = Find(player->GetGUID().GetCounter()))
-        for (ShelfEntry const& e : data->shelf)
+        for (ShelfEntry const& saved : data->shelf)
         {
+            ShelfEntry const e = Live(player, saved);
             Entry entry;
             entry.quest = e.quest;
             entry.status = e.status;
@@ -643,6 +832,9 @@ void Put(Player* player, Entry const& entry)
         data.shelf.push_back(e);
     }
     SaveShelfEntry(guid, e);
+    if (uint16 const slot = player->FindQuestSlot(e.quest); slot < MAX_QUEST_LOG_SIZE)
+        player->SetQuestSlot(slot, 0);
+    Hold(player, e);
     if (IsRealPlayer(player))
         SendSync(player);
 }
@@ -660,6 +852,7 @@ bool Drop(Player* player, uint32 questId)
     }
     if (!removed)
         return false;
+    Abandon(player, questId, true);
     DeleteShelfEntry(guid, questId);
     if (IsRealPlayer(player))
         SendSync(player);
@@ -671,19 +864,18 @@ uint32 Clear(Player* player)
     if (!player)
         return 0;
     ObjectGuid::LowType const guid = player->GetGUID().GetCounter();
-    std::size_t removed = 0;
+    std::vector<ShelfEntry> removed;
     {
         std::lock_guard lock(g_Mutex);
         if (CharacterShelf* data = Find(guid))
-        {
-            removed = data->shelf.size();
-            data->shelf.clear();
-        }
+            removed.swap(data->shelf);
     }
+    for (ShelfEntry const& entry : removed)
+        Abandon(player, entry.quest, true);
     CharacterDatabase.Execute("DELETE FROM `tofu_quest_shelf` WHERE `guid` = {}", guid);
     if (IsRealPlayer(player))
         SendSync(player);
-    return uint32(removed);
+    return uint32(removed.size());
 }
 }  // namespace TofuQuestShelf
 
@@ -784,8 +976,8 @@ public:
         AutoUnshelve(player);
     }
 
-    // Any accept, the shelf's own unshelve included (the core adds the quest before this hook). A shelved quest that is
-    // accepted again, from the shelf or from its giver, gets its saved progress back; for bots too (their hidden shelf).
+    // Any accept (the core adds the quest before this hook). A quest that was only a saved row on the shelf (no status)
+    // was just added empty: it leaves the shelf and gets its saved progress back; for bots too.
     void OnPlayerQuestAccept(Player* player, Quest const* quest) override
     {
         if (!g_Config.enable || !player || !quest)
@@ -849,16 +1041,35 @@ public:
 
     void OnPlayerCompleteQuest(Player* player, Quest const* quest) override
     {
-        if (!Active(player) || !quest)
+        if (!g_Config.enable || !player || !quest)
             return;
+        bool const real = IsRealPlayer(player);
+        uint32 const questId = quest->GetQuestId();
         ObjectGuid::LowType const guid = player->GetGUID().GetCounter();
+        bool wasShelved = false;
         {
             std::lock_guard lock(g_Mutex);
-            CharacterShelf& data = g_Shelves[guid];
-            data.entered.erase(quest->GetQuestId());
-            data.pendingUnshelve = true;
+            CharacterShelf* data = real ? &g_Shelves[guid] : Find(guid);
+            if (!data)
+                return;
+            // Turned in straight from the shelf.
+            wasShelved = std::erase_if(data->shelf, [questId](ShelfEntry const& e) { return e.quest == questId; }) > 0;
+            if (real)
+            {
+                data->entered.erase(questId);
+                data->pendingUnshelve = true;
+            }
         }
-        DeleteEntered(guid, quest->GetQuestId());
+        if (wasShelved)
+        {
+            DeleteShelfEntry(guid, questId);
+            LOG_INFO("module", "mod-tofu-quest-shelf: {} turned in quest {} from the shelf", player->GetName(), questId);
+        }
+        if (!real)
+            return;
+        DeleteEntered(guid, questId);
+        if (wasShelved)
+            SendSync(player);
     }
 
     void OnPlayerQuestAbandon(Player* player, uint32 questId) override
@@ -959,8 +1170,9 @@ public:
         else
         {
             Notify(player, Acore::StringFormat("Your quest shelf ({} quest{}):", shelf.size(), shelf.size() == 1 ? "" : "s"));
-            for (ShelfEntry const& entry : shelf)
+            for (ShelfEntry const& saved : shelf)
             {
+                ShelfEntry const entry = Live(player, saved);
                 Quest const* quest = sObjectMgr->GetQuestTemplate(entry.quest);
                 if (!quest)
                     continue;
@@ -1026,7 +1238,7 @@ public:
         if (!IsShelved(player, shelvedId))
             return Fail(handler, player, QuestName(shelvedId, player) + " is not on your quest shelf.");
         Quest const* shelvedQuest = sObjectMgr->GetQuestTemplate(shelvedId);
-        if (!shelvedQuest || !player->CanTakeQuest(shelvedQuest, false))
+        if (!shelvedQuest || !CannotTake(player, shelvedQuest).empty())
             return Fail(handler, player, "You cannot take " + QuestName(shelvedId, player) + " right now.");
         std::string why = Shelve(player, logId);
         if (!why.empty())
@@ -1054,15 +1266,16 @@ public:
         uint32 const questId = ParseQuest(args);
         if (!questId)
             return Fail(handler, player, "Usage: .shelf drop <quest link or id>");
+        if (!IsShelved(player, questId))
+            return Fail(handler, player, QuestName(questId, player) + " is not on your quest shelf.");
+        if (!Abandon(player, questId, false))
+            return Fail(handler, player, "Could not drop " + QuestName(questId, player) + ": its quest item cannot be taken back right now.");
         ObjectGuid::LowType const guid = player->GetGUID().GetCounter();
-        bool removed = false;
         {
             std::lock_guard lock(g_Mutex);
             if (CharacterShelf* data = Find(guid))
-                removed = std::erase_if(data->shelf, [questId](ShelfEntry const& e) { return e.quest == questId; }) > 0;
+                std::erase_if(data->shelf, [questId](ShelfEntry const& e) { return e.quest == questId; });
         }
-        if (!removed)
-            return Fail(handler, player, QuestName(questId, player) + " is not on your quest shelf.");
         DeleteShelfEntry(guid, questId);
         Tell(player, questId, TofuQuestShelf::Event::Dropped);
         Notify(player, QuestName(questId, player) + " was dropped from your quest shelf (abandoned).");

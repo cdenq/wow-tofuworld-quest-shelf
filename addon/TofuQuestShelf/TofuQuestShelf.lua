@@ -148,7 +148,7 @@ local update -- forward
 
 local function confirmDrop(entry)
   StaticPopupDialogs["TOFU_QUEST_SHELF_DROP"] = {
-    text = "Drop \"%s\" from your quest shelf? Its progress is lost, as if you abandoned it.",
+    text = "Drop \"%s\" from your quest shelf? Its progress and quest items are lost, as if you abandoned it.",
     button1 = YES, button2 = NO,
     OnAccept = function(self, data) send("shelf drop " .. data) end,
     timeout = 0, whileDead = 1, hideOnEscape = 1,

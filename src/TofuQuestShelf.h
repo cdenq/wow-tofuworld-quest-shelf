@@ -2,8 +2,8 @@
  * mod-tofu-quest-shelf (Tofu Worldview): the shelf's interface for other modules (mod-tofubots-adjustments).
  *
  * Every character can hold a shelf. Real players see theirs through the TofuQuestShelf addon and the .shelf commands; a
- * bot's shelf is hidden and is changed only through these calls (and an accept of a quest it holds on the shelf, which
- * brings the quest back with its saved progress, as for a player). Call these on the world thread, or on the character's
+ * bot's shelf is hidden and is changed only through these calls (and a turn-in of a quest on it). A shelved quest keeps
+ * its status (Player::GetQuestStatus) and its items and has no log slot (Player::FindQuestSlot). Call these on the world thread, or on the character's
  * own map thread.
  */
 
@@ -32,7 +32,7 @@ namespace TofuQuestShelf
     enum class Event
     {
         Shelved,   // a quest went from his log to his shelf
-        TakenBack, // a shelved quest came back into his log (take, swap, auto unshelve, or an accept at its giver)
+        TakenBack, // a shelved quest came back into his log (take, swap, or auto unshelve)
         Dropped    // .shelf drop: the shelved quest was abandoned for good
     };
 
@@ -57,7 +57,7 @@ namespace TofuQuestShelf
     // Puts a quest on the shelf with the given progress, without it being in the log (replaces a shelved copy).
     void Put(Player* player, Entry const& entry);
 
-    // Removes one shelved quest, or all of them, without telling the listener.
+    // Abandons one shelved quest, or all of them (status and quest items go), without telling the listener.
     bool Drop(Player* player, uint32 questId);
     uint32 Clear(Player* player);
 }
